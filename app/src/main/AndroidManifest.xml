@@ -2,7 +2,7 @@
 <manifest xmlns:android="http://schemas.android.com/apk/res/android">
     <application android:label="HyperOS SidePanel Restorer">
         <meta-data android:name="xposedmodule" android:value="true" />
-        <meta-data android:name="xposeddescription" android:value="HyperOS 4 video toolbox side-swipe compatibility research module (diagnostic build)." />
+        <meta-data android:name="xposeddescription" android:value="恢复 HyperOS 4 视频工具箱横屏左上角透明滑动条与侧边栏快捷呼出入口" />
         <meta-data android:name="xposedminversion" android:value="82" />
     </application>
 </manifest>
