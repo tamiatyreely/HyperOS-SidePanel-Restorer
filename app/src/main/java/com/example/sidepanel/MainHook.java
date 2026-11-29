@@ -1,434 +1,255 @@
 package com.example.sidepanel;
 
-import android.app.Service;
 import android.content.ComponentName;
-import android.content.Context;
-import android.content.Intent;
 
 import java.lang.reflect.Field;
 import java.lang.reflect.Method;
 import java.lang.reflect.Modifier;
 import java.util.Enumeration;
+import java.util.HashSet;
 import java.util.Set;
 import java.util.concurrent.ConcurrentHashMap;
 import java.util.concurrent.ExecutorService;
 import java.util.concurrent.Executors;
+import java.util.concurrent.atomic.AtomicInteger;
 
 import dalvik.system.DexFile;
 import de.robv.android.xposed.IXposedHookLoadPackage;
 import de.robv.android.xposed.XC_MethodHook;
 import de.robv.android.xposed.XposedBridge;
-import de.robv.android.xposed.XposedHelpers;
 import de.robv.android.xposed.callbacks.XC_LoadPackage;
 
 /**
- * HyperOS 4 视频工具箱横屏左上角透明滑动条恢复模块主入口。
- * 作用域：com.miui.securitycenter（手机管家 / 安全服务）
+ * 纯原生路径定位版（不绘制任何自定义浮层）：
+ * 对比「横屏进入游戏（原生透明条出现）」与「横屏进入视频工具箱应用（透明条未出现）」
+ * 在 com.miui.securitycenter 与 com.android.systemui 中的原生调用、参数与返回值差异。
  */
 public final class MainHook implements IXposedHookLoadPackage {
 
-    public static final String TAG = "[SP-RESTORE] ";
+    private static final String TAG = "[SP-NATIVE] ";
 
-    private static final String SECURITY_CENTER_PKG = "com.miui.securitycenter";
-    private static final String CLS_VTB_SERVICE = "com.miui.gamebooster.service.VideoToolBoxService";
-    private static final String CLS_GAME_SERVICE = "com.miui.gamebooster.service.GameBoosterService";
-    private static final String CLS_DOCK_SERVICE = "com.miui.gamebooster.service.DockWindowManagerService";
-    private static final String CLS_SIDEBAR_BINDER = "com.miui.gamebooster.service.DockWindowManagerService$SidebarOverlayBinder";
+    private static final Set<String> HOOKED = ConcurrentHashMap.newKeySet();
+    private static final ConcurrentHashMap<String, AtomicInteger> COUNTS = new ConcurrentHashMap<>();
+    private static final ExecutorService SCAN_EXEC = Executors.newSingleThreadExecutor();
 
-    private static final Set<String> HOOKED_CLASSES = ConcurrentHashMap.newKeySet();
-    private static final ExecutorService BG_EXECUTOR = Executors.newSingleThreadExecutor();
-
-    private static final String[] TRIGGER_KEYWORDS = {
-            "sidebar", "toolbox", "videobox", "vtb", "slidebar", "slide",
-            "dock", "overlay", "panel", "show", "open", "invoke",
-            "trigger", "gesture", "drag", "swipe", "line", "region",
-            "foreground", "activity", "enter", "exit"
+    private static final String[] SECURITY_CORE_CLASSES = {
+            "com.miui.gamebooster.service.VideoToolBoxService",
+            "com.miui.gamebooster.videobox.services.VideoToolBoxService",
+            "com.miui.gamebooster.service.GameBoosterService",
+            "com.miui.gamebooster.service.DockWindowManagerService",
+            "com.miui.gamebooster.service.DockWindowManagerService$SidebarOverlayBinder"
     };
 
-    private static volatile boolean overlayStarted = false;
+    private static final String[] METHOD_KEYWORDS = {
+            "sidebar", "slidebar", "toolbox", "videobox", "vtb",
+            "dock", "overlay", "line", "bar", "handle", "tips",
+            "region", "drag", "swipe", "gesture", "show", "hide",
+            "enter", "exit", "foreground", "activity", "orient", "land",
+            "support", "enable", "game"
+    };
 
     @Override
     public void handleLoadPackage(final XC_LoadPackage.LoadPackageParam lp) {
-        if (!SECURITY_CENTER_PKG.equals(lp.packageName)) {
+        final String pkg = lp.packageName;
+        if (!"com.miui.securitycenter".equals(pkg) && !"com.android.systemui".equals(pkg)) {
             return;
         }
 
-        XposedBridge.log(TAG + "Loaded in process=" + lp.processName);
+        // 只要作用域勾选正确，重启后这里必出日志，用于确认模块已加载
+        XposedBridge.log(TAG + "LOADED pkg=" + pkg + " process=" + lp.processName);
 
-        hookServiceLifecycle(lp, CLS_VTB_SERVICE, true);
-        hookServiceLifecycle(lp, CLS_DOCK_SERVICE, true);
-        hookServiceLifecycle(lp, CLS_GAME_SERVICE, false);
-        hookSidebarBinder(lp);
-        hookForegroundInfoListener(lp);
-
-        // 异步扫描侧边栏核心类，避免阻塞安全中心启动
-        BG_EXECUTOR.execute(new Runnable() {
+        SCAN_EXEC.execute(new Runnable() {
             @Override
             public void run() {
-                hookImportantMethods(lp, CLS_VTB_SERVICE, true);
-                hookImportantMethods(lp, CLS_DOCK_SERVICE, true);
-                hookImportantMethods(lp, CLS_SIDEBAR_BINDER, true);
-                scanDexForSidebarClasses(lp);
+                if ("com.miui.securitycenter".equals(pkg)) {
+                    for (String cls : SECURITY_CORE_CLASSES) {
+                        hookClassIfPresent(lp, cls, true);
+                    }
+                    scanAllDex(lp, true);
+                } else if ("com.android.systemui".equals(pkg)) {
+                    scanAllDex(lp, false);
+                }
             }
         });
     }
 
     /**
-     * Hook 核心 Service 的生命周期（Android 框架标准方法，不会被混淆）
+     * 遍历 ClassLoader 内全部 Multi-DEX（解决 SecurityCenter 多 dex 漏扫问题）
      */
-    private static void hookServiceLifecycle(
-            final XC_LoadPackage.LoadPackageParam lp,
-            final String className,
-            final boolean canHostOverlay) {
+    private static void scanAllDex(XC_LoadPackage.LoadPackageParam lp, boolean isSecurityCenter) {
+        Set<String> matchedClasses = new HashSet<>();
+        boolean scannedFromClassLoader = false;
+
         try {
-            Class<?> clazz = XposedHelpers.findClassIfExists(className, lp.classLoader);
-            if (clazz == null) {
-                return;
+            Class<?> baseDexCls = Class.forName("dalvik.system.BaseDexClassLoader");
+            Field pathListField = baseDexCls.getDeclaredField("pathList");
+            pathListField.setAccessible(true);
+            Object pathList = pathListField.get(lp.classLoader);
+
+            if (pathList != null) {
+                Field dexElementsField = pathList.getClass().getDeclaredField("dexElements");
+                dexElementsField.setAccessible(true);
+                Object[] elements = (Object[]) dexElementsField.get(pathList);
+                if (elements != null) {
+                    for (Object elem : elements) {
+                        if (elem == null) {
+                            continue;
+                        }
+                        Field dexFileField = elem.getClass().getDeclaredField("dexFile");
+                        dexFileField.setAccessible(true);
+                        DexFile df = (DexFile) dexFileField.get(elem);
+                        if (df != null) {
+                            collectMatchingClasses(df, isSecurityCenter, matchedClasses);
+                            scannedFromClassLoader = true;
+                        }
+                    }
+                }
             }
-
-            XposedHelpers.findAndHookMethod(clazz, "onCreate", new XC_MethodHook() {
-                @Override
-                protected void afterHookedMethod(MethodHookParam param) {
-                    if (!(param.thisObject instanceof Service)) {
-                        return;
-                    }
-                    Service service = (Service) param.thisObject;
-                    Context appCtx = service.getApplicationContext();
-                    Context ctx = appCtx != null ? appCtx : service;
-
-                    NativeSidebarInvoker.get().registerInstance(className, service);
-                    NativeSidebarInvoker.get().init(ctx);
-                    VtbAllowlistTracker.get().init(ctx);
-
-                    if (CLS_GAME_SERVICE.equals(className)) {
-                        VtbAllowlistTracker.get().onGameServiceActive(true);
-                    }
-
-                    if (canHostOverlay && !overlayStarted) {
-                        overlayStarted = true;
-                        XposedBridge.log(TAG + "Hosting top-left handle in " + className
-                                + " (process=" + lp.processName + ")");
-                        TopLeftHandleOverlay.get().init(ctx);
-                    }
-                }
-            });
-
-            XposedHelpers.findAndHookMethod(clazz, "onDestroy", new XC_MethodHook() {
-                @Override
-                protected void beforeHookedMethod(MethodHookParam param) {
-                    if (CLS_GAME_SERVICE.equals(className)) {
-                        VtbAllowlistTracker.get().onGameServiceActive(false);
-                    }
-                }
-            });
-
-            XposedHelpers.findAndHookMethod(clazz, "onBind", Intent.class, new XC_MethodHook() {
-                @Override
-                protected void afterHookedMethod(MethodHookParam param) {
-                    Object binder = param.getResult();
-                    if (binder != null) {
-                        NativeSidebarInvoker.get().registerInstance(
-                                binder.getClass().getName(), binder);
-                    }
-                }
-            });
-
-            XposedBridge.log(TAG + "Lifecycle hooked: " + className);
         } catch (Throwable t) {
-            XposedBridge.log(TAG + "Lifecycle hook failed for " + className + ": " + t);
+            XposedBridge.log(TAG + "ClassLoader dex scan fallback (" + lp.processName + "): " + t);
         }
-    }
 
-    /**
-     * 捕获 SidebarOverlayBinder 实例及其方法
-     */
-    private static void hookSidebarBinder(final XC_LoadPackage.LoadPackageParam lp) {
-        try {
-            Class<?> binderCls = XposedHelpers.findClassIfExists(CLS_SIDEBAR_BINDER, lp.classLoader);
-            if (binderCls == null) {
-                return;
-            }
-            XposedBridge.hookAllConstructors(binderCls, new XC_MethodHook() {
-                @Override
-                protected void afterHookedMethod(MethodHookParam param) {
-                    if (param.thisObject != null) {
-                        NativeSidebarInvoker.get().registerInstance(CLS_SIDEBAR_BINDER, param.thisObject);
+        if (!scannedFromClassLoader && lp.appInfo != null && lp.appInfo.sourceDir != null) {
+            DexFile dex = null;
+            try {
+                dex = new DexFile(lp.appInfo.sourceDir);
+                collectMatchingClasses(dex, isSecurityCenter, matchedClasses);
+            } catch (Throwable t) {
+                XposedBridge.log(TAG + "APK DexFile scan failed: " + t);
+            } finally {
+                if (dex != null) {
+                    try {
+                        dex.close();
+                    } catch (Throwable ignored) {
                     }
                 }
-            });
-        } catch (Throwable t) {
-            XposedBridge.log(TAG + "SidebarOverlayBinder ctor hook failed: " + t);
-        }
-    }
-
-    /**
-     * Hook MIUI/HyperOS 框架级前台应用切换回调（IForegroundInfoListener.onForegroundInfoChanged）
-     */
-    private static void hookForegroundInfoListener(final XC_LoadPackage.LoadPackageParam lp) {
-        try {
-            Class<?> stubCls = XposedHelpers.findClassIfExists(
-                    "miui.process.IForegroundInfoListener$Stub", lp.classLoader);
-            if (stubCls != null) {
-                XposedBridge.hookAllMethods(stubCls, "onTransact", new XC_MethodHook() {
-                    @Override
-                    protected void afterHookedMethod(MethodHookParam param) {
-                        // 仅用于确认 AIDL 存活，具体包名从实现类的 onForegroundInfoChanged 提取
-                    }
-                });
             }
-        } catch (Throwable ignored) {
+        }
+
+        XposedBridge.log(TAG + "SCAN DONE process=" + lp.processName
+                + " matchedClasses=" + matchedClasses.size());
+
+        for (String cls : matchedClasses) {
+            hookClassIfPresent(lp, cls, false);
         }
     }
 
-    /**
-     * 扫描安全中心 DEX 中所有侧边栏相关类并挂钩
-     */
-    private static void scanDexForSidebarClasses(final XC_LoadPackage.LoadPackageParam lp) {
-        String apk = lp.appInfo != null ? lp.appInfo.sourceDir : null;
-        if (apk == null) {
-            return;
-        }
-        DexFile dex = null;
-        int matched = 0;
-        try {
-            dex = new DexFile(apk);
-            Enumeration<String> entries = dex.entries();
-            while (entries.hasMoreElements()) {
-                String name = entries.nextElement();
+    private static void collectMatchingClasses(
+            DexFile df, boolean isSecurityCenter, Set<String> out) {
+        Enumeration<String> entries = df.entries();
+        while (entries.hasMoreElements()) {
+            String name = entries.nextElement();
+            if (name == null) {
+                continue;
+            }
+            String lower = name.toLowerCase();
+
+            if (isSecurityCenter) {
                 if (name.startsWith("com.miui.dock.sidebar.")
                         || name.startsWith("com.miui.sidebar.")
                         || name.startsWith("com.miui.gamebooster.videobox.")
-                        || name.startsWith(CLS_VTB_SERVICE + "$")
-                        || name.startsWith(CLS_DOCK_SERVICE + "$")) {
-                    matched++;
-                    hookImportantMethods(lp, name, false);
+                        || lower.contains("videotoolbox")
+                        || lower.contains("dockwindowmanager")
+                        || lower.contains("sidebaroverlay")
+                        || lower.contains("slidebar")
+                        || lower.contains("sidebarline")
+                        || lower.contains("dockline")) {
+                    out.add(name);
                 }
-            }
-            XposedBridge.log(TAG + "Scanned sidebar/vtb classes=" + matched);
-        } catch (Throwable t) {
-            XposedBridge.log(TAG + "DEX scan error: " + t);
-        } finally {
-            if (dex != null) {
-                try {
-                    dex.close();
-                } catch (Throwable ignored) {
+            } else {
+                // SystemUI 中只关注侧边栏/滑动条相关类，避免噪音
+                if (lower.contains("sidebar")
+                        || lower.contains("slidebar")
+                        || lower.contains("videotoolbox")
+                        || lower.contains("dockline")) {
+                    out.add(name);
                 }
             }
         }
     }
 
-    /**
-     * 挂钩核心类方法：
-     * 1. 捕获前台包名与 VTB 进入/退出信号
-     * 2. 捕获侧边栏控制器活体实例与真实呼出方法（自学习）
-     * 3. 尝试解除原生滑动条显示开关限制
-     */
-    private static void hookImportantMethods(
+    private static void hookClassIfPresent(
             final XC_LoadPackage.LoadPackageParam lp,
             final String className,
-            final boolean isCoreService) {
-        if (!HOOKED_CLASSES.add(className)) {
+            final boolean isCore) {
+        final String key = lp.processName + "|" + className;
+        if (!HOOKED.add(key)) {
             return;
         }
+
         try {
-            Class<?> clazz = Class.forName(className, false, lp.classLoader);
-            if (clazz.isInterface() || clazz.isEnum() || clazz.isAnnotation()) {
+            Class<?> c = Class.forName(className, false, lp.classLoader);
+            if (c.isInterface() || c.isEnum() || c.isAnnotation()) {
                 return;
             }
 
-            final boolean isSidebarPkg = className.startsWith("com.miui.dock.sidebar.")
+            final boolean hookAllNonNoisy = isCore
+                    || className.startsWith("com.miui.dock.sidebar.")
                     || className.startsWith("com.miui.sidebar.")
-                    || className.equals(CLS_DOCK_SERVICE)
-                    || className.equals(CLS_SIDEBAR_BINDER);
+                    || className.toLowerCase().contains("slidebar")
+                    || className.toLowerCase().contains("sidebarline")
+                    || className.toLowerCase().contains("dockline")
+                    || className.toLowerCase().contains("videotoolboxservice");
 
-            if (isSidebarPkg) {
-                try {
-                    XposedBridge.hookAllConstructors(clazz, new XC_MethodHook() {
-                        @Override
-                        protected void afterHookedMethod(MethodHookParam param) {
-                            if (param.thisObject != null) {
-                                NativeSidebarInvoker.get().registerInstance(className, param.thisObject);
-                            }
-                        }
-                    });
-                } catch (Throwable ignored) {
-                }
-            }
-
-            for (final Method m : clazz.getDeclaredMethods()) {
+            int hookedCount = 0;
+            for (final Method m : c.getDeclaredMethods()) {
                 int mod = m.getModifiers();
                 if (Modifier.isAbstract(mod) || Modifier.isNative(mod) || m.isSynthetic()) {
                     continue;
                 }
 
-                final String methodName = m.getName();
-                final String lower = methodName.toLowerCase();
-
-                // 1) 前台应用监听：onForegroundInfoChanged(ForegroundInfo) / onActivityChanged(ComponentName, ComponentName)
-                if ("onForegroundInfoChanged".equals(methodName) || "onActivityChanged".equals(methodName)) {
-                    hookForegroundCallback(m);
+                String mn = m.getName().toLowerCase();
+                if (isNoisyMethod(mn)) {
                     continue;
                 }
 
-                // 2) 判断是否需要监控
-                boolean interested = isSidebarPkg || isCoreService;
-                if (!interested) {
-                    for (String word : TRIGGER_KEYWORDS) {
-                        if (lower.contains(word)) {
-                            interested = true;
+                boolean match = hookAllNonNoisy;
+                if (!match) {
+                    for (String word : METHOD_KEYWORDS) {
+                        if (mn.contains(word)) {
+                            match = true;
                             break;
                         }
                     }
                 }
-                if (!interested) {
+                if (!match) {
                     continue;
                 }
 
-                // 排除高频渲染/基础 Object 方法，防止卡顿
-                if (isNoisyMethod(lower)) {
-                    continue;
-                }
-
-                final boolean isLineGateGetter = isNativeLineGateMethod(m, lower);
-                final boolean isVtbStateMethod = className.startsWith(CLS_VTB_SERVICE)
-                        || className.startsWith("com.miui.gamebooster.videobox.");
-
+                final String sig = describe(m);
                 try {
                     m.setAccessible(true);
                     XposedBridge.hookMethod(m, new XC_MethodHook() {
                         @Override
-                        protected void beforeHookedMethod(MethodHookParam param) {
-                            // 尝试解锁 HyperOS 4 可能残留的原生滑动条显示开关
-                            if (isLineGateGateMatch(isLineGateGetter, m)) {
-                                param.setResult(Boolean.TRUE);
-                                return;
-                            }
-
-                            Object target = param.thisObject;
-                            if (target != null && (isSidebarPkg || isCoreService)) {
-                                NativeSidebarInvoker.get().registerInstance(className, target);
-                            }
-
-                            // 感知原生 VTB 进入/退出
-                            if (isVtbStateMethod) {
-                                inspectVtbStateCall(methodName, param.args);
-                            }
-
-                            // 捕获系统原生侧边栏打开动作用于自学习
-                            if (isSidebarPkg || isCoreService) {
-                                NativeSidebarInvoker.get().observeMethodCall(target, m, param.args);
+                        protected void afterHookedMethod(MethodHookParam param) {
+                            AtomicInteger counter = COUNTS.computeIfAbsent(
+                                    lp.processName + "|" + sig,
+                                    k -> new AtomicInteger());
+                            int n = counter.incrementAndGet();
+                            if (n <= 15) {
+                                XposedBridge.log(TAG + "[" + lp.processName + "] #" + n + " "
+                                        + sig
+                                        + " args=" + formatArgs(param.args)
+                                        + " => " + formatObj(param.getResult()));
                             }
                         }
                     });
+                    hookedCount++;
                 } catch (Throwable ignored) {
                 }
             }
-        } catch (Throwable ignored) {
-        }
-    }
 
-    private static void hookForegroundCallback(final Method m) {
-        try {
-            m.setAccessible(true);
-            XposedBridge.hookMethod(m, new XC_MethodHook() {
-                @Override
-                protected void beforeHookedMethod(MethodHookParam param) {
-                    if (param.args == null || param.args.length == 0) {
-                        return;
-                    }
-                    Object first = param.args[0];
-                    if (first == null) {
-                        return;
-                    }
-                    String pkg = null;
-                    if (first instanceof ComponentName) {
-                        pkg = ((ComponentName) first).getPackageName();
-                    } else if (first instanceof String) {
-                        pkg = (String) first;
-                    } else {
-                        pkg = extractPackageFromForegroundInfo(first);
-                    }
-                    if (pkg != null && !pkg.isEmpty()) {
-                        VtbAllowlistTracker.get().onForegroundPackageChanged(pkg);
-                        TopLeftHandleOverlay.get().refreshVisibilityAsync();
-                    }
-                }
-            });
-            XposedBridge.log(TAG + "Foreground callback hooked: "
-                    + m.getDeclaringClass().getName() + "#" + m.getName());
-        } catch (Throwable ignored) {
-        }
-    }
-
-    private static String extractPackageFromForegroundInfo(Object info) {
-        try {
-            Field f = info.getClass().getField("mForegroundPackageName");
-            Object val = f.get(info);
-            if (val instanceof String) {
-                return (String) val;
+            if (isCore || hookedCount > 0) {
+                XposedBridge.log(TAG + "HOOKED [" + lp.processName + "] "
+                        + className + " methods=" + hookedCount);
             }
-        } catch (Throwable ignored) {
-        }
-        try {
-            Field f = info.getClass().getDeclaredField("mForegroundPackageName");
-            f.setAccessible(true);
-            Object val = f.get(info);
-            if (val instanceof String) {
-                return (String) val;
+        } catch (ClassNotFoundException ignored) {
+            if (isCore) {
+                XposedBridge.log(TAG + "CORE CLASS NOT FOUND [" + lp.processName + "] " + className);
             }
-        } catch (Throwable ignored) {
+        } catch (Throwable t) {
+            XposedBridge.log(TAG + "CLASS ERROR " + className + " : " + t);
         }
-        return null;
-    }
-
-    private static void inspectVtbStateCall(String methodName, Object[] args) {
-        String lower = methodName.toLowerCase();
-        if (lower.contains("exit") || lower.contains("stop") || lower.contains("hide") || lower.contains("dismiss")) {
-            if (lower.contains("vtb") || lower.contains("videobox") || lower.contains("toolbox")) {
-                VtbAllowlistTracker.get().onNativeVtbStateChanged(false, null);
-                TopLeftHandleOverlay.get().refreshVisibilityAsync();
-                return;
-            }
-        }
-        if (lower.contains("enter") || lower.contains("start") || lower.contains("show") || lower.contains("open")) {
-            if (lower.contains("vtb") || lower.contains("videobox") || lower.contains("toolbox")) {
-                String pkg = null;
-                if (args != null) {
-                    for (Object a : args) {
-                        if (a instanceof String && ((String) a).contains(".")) {
-                            pkg = (String) a;
-                            break;
-                        }
-                    }
-                }
-                VtbAllowlistTracker.get().onNativeVtbStateChanged(true, pkg);
-                TopLeftHandleOverlay.get().refreshVisibilityAsync();
-            }
-        }
-    }
-
-    private static boolean isNativeLineGateMethod(Method m, String lower) {
-        if (m.getReturnType() != boolean.class && m.getReturnType() != Boolean.class) {
-            return false;
-        }
-        if (m.getParameterTypes().length > 1) {
-            return false;
-        }
-        boolean hasLineWord = lower.contains("slidebar") || lower.contains("sidebarline")
-                || lower.contains("dockline") || lower.contains("showline");
-        boolean hasGateWord = lower.startsWith("is") || lower.startsWith("should")
-                || lower.startsWith("can") || lower.startsWith("support");
-        return hasLineWord && hasGateWord;
-    }
-
-    private static boolean isLineGateGateMatch(boolean isLineGateGetter, Method m) {
-        if (!isLineGateGetter) {
-            return false;
-        }
-        // 仅在横屏且前台是视频工具箱应用时才放行原生滑动条开关，避免污染竖屏或非视频应用
-        return TopLeftHandleOverlay.get().isLandscapeNow()
-                && VtbAllowlistTracker.get().isCurrentAppVideoToolbox()
-                && !VtbAllowlistTracker.get().isGameBoosterActive();
     }
 
     private static boolean isNoisyMethod(String lower) {
@@ -441,8 +262,61 @@ public final class MainHook implements IXposedHookLoadPackage {
                 || lower.equals("dispatchtouchevent")
                 || lower.equals("ontouchevent")
                 || lower.equals("run")
-                || lower.equals("handlemessage")
                 || lower.startsWith("access$")
                 || lower.startsWith("lambda$");
+    }
+
+    private static String describe(Method m) {
+        StringBuilder sb = new StringBuilder();
+        sb.append(m.getDeclaringClass().getName()).append('#').append(m.getName()).append('(');
+        Class<?>[] p = m.getParameterTypes();
+        for (int i = 0; i < p.length; i++) {
+            if (i > 0) {
+                sb.append(',');
+            }
+            sb.append(p[i].getSimpleName());
+        }
+        sb.append(')');
+        return sb.toString();
+    }
+
+    private static String formatArgs(Object[] args) {
+        if (args == null || args.length == 0) {
+            return "[]";
+        }
+        StringBuilder sb = new StringBuilder("[");
+        for (int i = 0; i < args.length; i++) {
+            if (i > 0) {
+                sb.append(", ");
+            }
+            sb.append(formatObj(args[i]));
+        }
+        sb.append(']');
+        return sb.toString();
+    }
+
+    private static String formatObj(Object obj) {
+        if (obj == null) {
+            return "null";
+        }
+        if (obj instanceof Boolean || obj instanceof Number) {
+            return String.valueOf(obj);
+        }
+        if (obj instanceof CharSequence) {
+            String s = obj.toString();
+            return s.length() > 80 ? "\"" + s.substring(0, 80) + "...\"" : "\"" + s + "\"";
+        }
+        if (obj instanceof ComponentName) {
+            return ((ComponentName) obj).flattenToShortString();
+        }
+        // 提取 MIUI ForegroundInfo 中的前台包名
+        if (obj.getClass().getName().endsWith("ForegroundInfo")) {
+            try {
+                Field f = obj.getClass().getField("mForegroundPackageName");
+                return "ForegroundInfo(" + f.get(obj) + ")";
+            } catch (Throwable ignored) {
+            }
+        }
+        return obj.getClass().getSimpleName();
     }
 }
