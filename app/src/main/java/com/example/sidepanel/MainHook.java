@@ -60,9 +60,6 @@ public final class MainHook implements IXposedHookLoadPackage {
         hookSidebarTouchReset(lp.classLoader);
     }
 
-    /**
-     * 1. 放行 DockWindowManagerService#j2()，并缓存服务实例
-     */
     private static void hookDockWindowManagerService(ClassLoader cl) {
         try {
             Class<?> dockCls = XposedHelpers.findClassIfExists(DOCK_SERVICE_CLASS, cl);
@@ -95,11 +92,12 @@ public final class MainHook implements IXposedHookLoadPackage {
                 }
             });
 
-            // 防止横屏状态下配置刷新后坐标或状态被错误重置
             XposedHelpers.findAndHookMethod(dockCls, "f2", new XC_MethodHook() {
                 @Override
                 protected void afterHookedMethod(MethodHookParam param) {
-                    dockServiceRef = new WeakReference<Object>(param.thisObject);
+                    if (param.thisObject != null) {
+                        dockServiceRef = new WeakReference<Object>(param.thisObject);
+                    }
                     ensureTopLeftHandleReady();
                 }
             });
@@ -110,9 +108,6 @@ public final class MainHook implements IXposedHookLoadPackage {
         }
     }
 
-    /**
-     * 2. 监听并修复侧边栏控制器 com.miui.dock.sidebar.p
-     */
     private static void hookSidebarController(ClassLoader cl) {
         try {
             Class<?> ctrlCls = XposedHelpers.findClassIfExists(SIDEBAR_CTRL_CLASS, cl);
@@ -120,27 +115,29 @@ public final class MainHook implements IXposedHookLoadPackage {
                 return;
             }
 
-            // 捕获 p 实例并纠正横屏 Y 坐标（横屏左上角必须为 0，不能是竖屏的 770）
             XposedHelpers.findAndHookMethod(ctrlCls, "a0", int.class, new XC_MethodHook() {
                 @Override
                 protected void beforeHookedMethod(MethodHookParam param) {
-                    sidebarCtrlRef = new WeakReference<Object>(param.thisObject);
+                    if (param.thisObject != null) {
+                        sidebarCtrlRef = new WeakReference<Object>(param.thisObject);
+                    }
                     Object dock = dockServiceRef.get();
                     if (isVideoToolboxMode(dock) && isLandscape()) {
-                        int y = (Integer) param.args[0];
+                        int y = ((Integer) param.args[0]).intValue();
                         if (y > 100) {
-                            param.args[0] = 0;
+                            param.args[0] = Integer.valueOf(0);
                         }
                     }
                 }
             });
 
-            // 当 p#W(false) 收起侧边栏时，记录状态并确保滑条恢复可交互
             XposedHelpers.findAndHookMethod(ctrlCls, "W", boolean.class, new XC_MethodHook() {
                 @Override
                 protected void afterHookedMethod(MethodHookParam param) {
-                    sidebarCtrlRef = new WeakReference<Object>(param.thisObject);
-                    boolean expanded = (Boolean) param.args[0];
+                    if (param.thisObject != null) {
+                        sidebarCtrlRef = new WeakReference<Object>(param.thisObject);
+                    }
+                    boolean expanded = ((Boolean) param.args[0]).booleanValue();
                     if (!expanded) {
                         resetTouchStateAfterCollapse();
                         ensureTopLeftHandleReady();
@@ -152,9 +149,6 @@ public final class MainHook implements IXposedHookLoadPackage {
         }
     }
 
-    /**
-     * 3. 修复触摸控制器 com.miui.dock.sidebar.k 在侧边栏收起后的状态锁
-     */
     private static void hookSidebarTouchReset(ClassLoader cl) {
         try {
             Class<?> touchCls = XposedHelpers.findClassIfExists(SIDEBAR_TOUCH_CLASS, cl);
@@ -162,17 +156,21 @@ public final class MainHook implements IXposedHookLoadPackage {
                 return;
             }
 
-            XposedBridge.findAndHookMethod(touchCls, "u", new XC_MethodHook() {
+            XposedHelpers.findAndHookMethod(touchCls, "u", new XC_MethodHook() {
                 @Override
                 protected void beforeHookedMethod(MethodHookParam param) {
-                    sidebarTouchRef = new WeakReference<Object>(param.thisObject);
+                    if (param.thisObject != null) {
+                        sidebarTouchRef = new WeakReference<Object>(param.thisObject);
+                    }
                 }
             });
 
             XposedHelpers.findAndHookMethod(touchCls, "q", new XC_MethodHook() {
                 @Override
                 protected void afterHookedMethod(MethodHookParam param) {
-                    sidebarTouchRef = new WeakReference<Object>(param.thisObject);
+                    if (param.thisObject != null) {
+                        sidebarTouchRef = new WeakReference<Object>(param.thisObject);
+                    }
                     resetTouchStateAfterCollapse();
                     ensureTopLeftHandleReady();
                     if (LOG_COUNT.incrementAndGet() <= 10) {
@@ -185,9 +183,6 @@ public final class MainHook implements IXposedHookLoadPackage {
         }
     }
 
-    /**
-     * 复位触摸处理器 k 中的触发锁标志，避免第二次滑动被忽略
-     */
     private static void resetTouchStateAfterCollapse() {
         Object dock = dockServiceRef.get();
         if (!isVideoToolboxMode(dock) || !isLandscape()) {
@@ -198,7 +193,9 @@ public final class MainHook implements IXposedHookLoadPackage {
             return;
         }
         try {
-            for (Field f : touchObj.getClass().getDeclaredFields()) {
+            Field[] fields = touchObj.getClass().getDeclaredFields();
+            for (int i = 0; i < fields.length; i++) {
+                Field f = fields[i];
                 if (f.getType() == boolean.class) {
                     f.setAccessible(true);
                     if (f.getBoolean(touchObj)) {
@@ -210,9 +207,6 @@ public final class MainHook implements IXposedHookLoadPackage {
         }
     }
 
-    /**
-     * 确保侧边栏收起后，原生左上角滑条（RegionSamplingImageView）恢复可见与可触摸状态
-     */
     private static void ensureTopLeftHandleReady() {
         Object dock = dockServiceRef.get();
         Object ctrl = sidebarCtrlRef.get();
@@ -223,15 +217,14 @@ public final class MainHook implements IXposedHookLoadPackage {
             return;
         }
         try {
-            // 强制将滑条归位到左上角并重新显示
-            XposedHelpers.callMethod(ctrl, "a0", 0);
+            XposedHelpers.callMethod(ctrl, "a0", Integer.valueOf(0));
             Object handleView = XposedHelpers.callMethod(ctrl, "y");
             if (handleView instanceof View) {
                 View v = (View) handleView;
                 v.setVisibility(View.VISIBLE);
                 v.setEnabled(true);
                 v.setAlpha(1.0f);
-                XposedHelpers.callMethod(handleView, "g", false);
+                XposedHelpers.callMethod(handleView, "g", Boolean.FALSE);
             }
         } catch (Throwable ignored) {
         }
@@ -242,7 +235,7 @@ public final class MainHook implements IXposedHookLoadPackage {
             return false;
         }
         try {
-            Object res = XposedHelpers.callMethod(dockService, "z0", MODE_VIDEO_TOOLBOX);
+            Object res = XposedHelpers.callMethod(dockService, "z0", Integer.valueOf(MODE_VIDEO_TOOLBOX));
             return res instanceof Boolean && ((Boolean) res).booleanValue();
         } catch (Throwable ignored) {
             return false;
