@@ -4,9 +4,14 @@ import android.app.AndroidAppHelper;
 import android.content.Context;
 import android.content.res.Configuration;
 import android.view.Display;
+import android.view.MotionEvent;
 import android.view.Surface;
+import android.view.View;
 import android.view.WindowManager;
 
+import java.lang.reflect.Method;
+import java.lang.reflect.Modifier;
+import java.util.concurrent.ConcurrentHashMap;
 import java.util.concurrent.atomic.AtomicInteger;
 
 import de.robv.android.xposed.IXposedHookLoadPackage;
@@ -16,14 +21,8 @@ import de.robv.android.xposed.XposedHelpers;
 import de.robv.android.xposed.callbacks.XC_LoadPackage;
 
 /**
- * HyperOS 4 视频工具箱横屏原生左上角透明滑动条恢复模块（纯原生解锁版）。
- *
- * 原理（基于 OS4.0.0.12.XNBCNXM 运行日志）：
- * 1. 视频工具箱前台激活时，DockWindowManagerService 处于模式 3（z0(3) == true）。
- * 2. 横屏状态下，DockWindowManagerService 通过 j2() 判断是否显示左上角原生透明滑动条
- *    （RegionSamplingImageView + com.miui.dock.sidebar.f）。
- * 3. 仅在「视频工具箱模式 (z0(3) == true) + 当前为横屏」时将 j2() 放行为 true，
- *    既完整恢复与游戏工具箱一致的原生左上角透明滑动条，又不影响竖屏表现。
+ * HyperOS 4 视频工具箱横屏原生左上角透明滑动条恢复模块
+ * （带展开/收起状态链精简追踪，用于定位第二次无法滑出的状态锁）
  */
 public final class MainHook implements IXposedHookLoadPackage {
 
@@ -33,6 +32,16 @@ public final class MainHook implements IXposedHookLoadPackage {
             "com.miui.gamebooster.service.DockWindowManagerService";
     private static final int MODE_VIDEO_TOOLBOX = 3;
 
+    private static final String[] TRACE_CLASSES = {
+            "com.miui.gamebooster.service.DockWindowManagerService",
+            "com.miui.gamebooster.service.DockWindowManagerService$SidebarOverlayBinder",
+            "com.miui.dock.sidebar.k",
+            "com.miui.dock.sidebar.p",
+            "com.miui.dock.sidebar.d",
+            "com.miui.dock.sidebar.e",
+            "com.miui.dock.sidebar.RegionSamplingImageView"
+    };
+
     private static final ThreadLocal<Boolean> IN_HOOK = new ThreadLocal<Boolean>() {
         @Override
         protected Boolean initialValue() {
@@ -40,7 +49,8 @@ public final class MainHook implements IXposedHookLoadPackage {
         }
     };
 
-    private static final AtomicInteger UNLOCK_LOG_COUNT = new AtomicInteger(0);
+    private static final ConcurrentHashMap<String, AtomicInteger> CALL_COUNTS =
+            new ConcurrentHashMap<String, AtomicInteger>();
 
     @Override
     public void handleLoadPackage(final XC_LoadPackage.LoadPackageParam lp) {
@@ -48,15 +58,18 @@ public final class MainHook implements IXposedHookLoadPackage {
             return;
         }
 
-        // DockWindowManagerService 运行在 com.miui.securitycenter:ui 进程中
         if (lp.processName != null && !lp.processName.endsWith(":ui")) {
             return;
         }
 
+        hookJ2Unlock(lp.classLoader);
+        hookLifecycleTrace(lp.classLoader);
+    }
+
+    private static void hookJ2Unlock(ClassLoader cl) {
         try {
-            Class<?> dockCls = XposedHelpers.findClassIfExists(DOCK_SERVICE_CLASS, lp.classLoader);
+            Class<?> dockCls = XposedHelpers.findClassIfExists(DOCK_SERVICE_CLASS, cl);
             if (dockCls == null) {
-                XposedBridge.log(TAG + "DockWindowManagerService not found in " + lp.processName);
                 return;
             }
 
@@ -66,7 +79,6 @@ public final class MainHook implements IXposedHookLoadPackage {
                     if (Boolean.TRUE.equals(IN_HOOK.get())) {
                         return;
                     }
-                    // 若原生已返回 true（如游戏模式），直接保持原样
                     Object orig = param.getResult();
                     if (orig instanceof Boolean && ((Boolean) orig).booleanValue()) {
                         return;
@@ -76,9 +88,6 @@ public final class MainHook implements IXposedHookLoadPackage {
                     try {
                         if (isVideoToolboxMode(param.thisObject) && isLandscape()) {
                             param.setResult(Boolean.TRUE);
-                            if (UNLOCK_LOG_COUNT.incrementAndGet() <= 5) {
-                                XposedBridge.log(TAG + "Unlocked native top-left bar for VideoToolbox in landscape");
-                            }
                         }
                     } finally {
                         IN_HOOK.set(Boolean.FALSE);
@@ -86,15 +95,101 @@ public final class MainHook implements IXposedHookLoadPackage {
                 }
             });
 
-            XposedBridge.log(TAG + "Hooked DockWindowManagerService#j2() in " + lp.processName);
+            XposedBridge.log(TAG + "Hooked j2() in :ui");
         } catch (Throwable t) {
-            XposedBridge.log(TAG + "Hook failed: " + t);
+            XposedBridge.log(TAG + "Hook j2() failed: " + t);
         }
     }
 
-    /**
-     * 调用原生 DockWindowManagerService#z0(3) 判断当前是否处于视频工具箱模式
-     */
+    private static void hookLifecycleTrace(ClassLoader cl) {
+        for (String clsName : TRACE_CLASSES) {
+            try {
+                Class<?> cls = XposedHelpers.findClassIfExists(clsName, cl);
+                if (cls == null) {
+                    continue;
+                }
+                for (final Method m : cls.getDeclaredMethods()) {
+                    int mod = m.getModifiers();
+                    if (Modifier.isAbstract(mod) || Modifier.isNative(mod) || m.isSynthetic()) {
+                        continue;
+                    }
+                    final String mn = m.getName();
+                    // 跳过高频动画帧与重复 getter，只保留状态切换与手势判定
+                    if (isNoisy(mn)) {
+                        continue;
+                    }
+                    final String sig = cls.getSimpleName() + "#" + mn + "(" + paramNames(m) + ")";
+                    m.setAccessible(true);
+                    XposedBridge.hookMethod(m, new XC_MethodHook() {
+                        @Override
+                        protected void afterHookedMethod(MethodHookParam param) {
+                            AtomicInteger c = CALL_COUNTS.get(sig);
+                            if (c == null) {
+                                AtomicInteger n = new AtomicInteger(0);
+                                AtomicInteger old = CALL_COUNTS.putIfAbsent(sig, n);
+                                c = old != null ? old : n;
+                            }
+                            int count = c.incrementAndGet();
+                            if (count <= 25) {
+                                XposedBridge.log(TAG + "#" + count + " " + sig
+                                        + " args=" + formatArgs(param.args)
+                                        + " => " + formatVal(param.getResult()));
+                            }
+                        }
+                    });
+                }
+            } catch (Throwable ignored) {
+            }
+        }
+    }
+
+    private static boolean isNoisy(String mn) {
+        return mn.equals("N0") || mn.equals("Y0") || mn.equals("B")
+                || mn.equals("C") || mn.equals("n") || mn.equals("o")
+                || mn.equals("w") || mn.equals("x") || mn.equals("y")
+                || mn.equals("J") || mn.equals("L") || mn.equals("s")
+                || mn.equals("m") || mn.equals("l") || mn.equals("i")
+                || mn.equals("j") || mn.equals("h") || mn.equals("draw")
+                || mn.equals("onDraw") || mn.equals("onMeasure") || mn.equals("onLayout")
+                || mn.equals("toString") || mn.equals("hashCode") || mn.equals("equals")
+                || mn.startsWith("access$") || mn.startsWith("lambda$");
+    }
+
+    private static String paramNames(Method m) {
+        Class<?>[] ps = m.getParameterTypes();
+        StringBuilder sb = new StringBuilder();
+        for (int i = 0; i < ps.length; i++) {
+            if (i > 0) sb.append(',');
+            sb.append(ps[i].getSimpleName());
+        }
+        return sb.toString();
+    }
+
+    private static String formatArgs(Object[] args) {
+        if (args == null || args.length == 0) return "[]";
+        StringBuilder sb = new StringBuilder("[");
+        for (int i = 0; i < args.length; i++) {
+            if (i > 0) sb.append(", ");
+            sb.append(formatVal(args[i]));
+        }
+        return sb.append(']').toString();
+    }
+
+    private static String formatVal(Object o) {
+        if (o == null) return "null";
+        if (o instanceof Boolean || o instanceof Number) return String.valueOf(o);
+        if (o instanceof CharSequence) return "\"" + o + "\"";
+        if (o instanceof MotionEvent) {
+            MotionEvent e = (MotionEvent) o;
+            return "ME(act=" + e.getActionMasked() + ",x=" + Math.round(e.getRawX()) + ",y=" + Math.round(e.getRawY()) + ")";
+        }
+        if (o instanceof View) {
+            View v = (View) o;
+            return v.getClass().getSimpleName() + "(vis=" + v.getVisibility() + ",w=" + v.getWidth() + ",h=" + v.getHeight() + ")";
+        }
+        return o.getClass().getSimpleName();
+    }
+
     private static boolean isVideoToolboxMode(Object dockService) {
         if (dockService == null) {
             return false;
@@ -107,9 +202,6 @@ public final class MainHook implements IXposedHookLoadPackage {
         }
     }
 
-    /**
-     * 判断当前屏幕是否处于横屏（90° 或 270°）
-     */
     @SuppressWarnings("deprecation")
     private static boolean isLandscape() {
         try {
