@@ -6,6 +6,7 @@ import android.content.res.Configuration;
 import android.os.Handler;
 import android.os.Looper;
 import android.view.Display;
+import android.view.MotionEvent;
 import android.view.Surface;
 import android.view.View;
 import android.view.WindowManager;
@@ -22,10 +23,6 @@ import de.robv.android.xposed.callbacks.XC_LoadPackage;
 
 /**
  * HyperOS 4 视频工具箱横屏原生左上角透明滑动条恢复模块。
- *
- * 1. 放行 DockWindowManagerService#j2()，恢复横屏视频工具箱原生左上角透明滑条。
- * 2. 侧边栏实际展开并收起后，隐藏残留的透明全屏面板容器 p#B() 并复位触摸状态，
- *    避免透明面板遮挡左上角滑条导致第二次无法滑动。
  */
 public final class MainHook implements IXposedHookLoadPackage {
 
@@ -36,6 +33,7 @@ public final class MainHook implements IXposedHookLoadPackage {
             "com.miui.gamebooster.service.DockWindowManagerService";
     private static final String SIDEBAR_CTRL_CLASS = "com.miui.dock.sidebar.p";
     private static final String SIDEBAR_TOUCH_CLASS = "com.miui.dock.sidebar.k";
+    private static final String HANDLE_ROOT_CLASS = "com.miui.dock.sidebar.e";
     private static final String HANDLE_VIEW_CLASS =
             "com.miui.dock.sidebar.RegionSamplingImageView";
     private static final String ANIM_LISTENER_CLASS = "com.miui.dock.sidebar.d$d";
@@ -51,7 +49,7 @@ public final class MainHook implements IXposedHookLoadPackage {
         }
     };
 
-    private static final ThreadLocal<Boolean> IN_CLEANUP = new ThreadLocal<Boolean>() {
+    private static final ThreadLocal<Boolean> IN_RESTORE = new ThreadLocal<Boolean>() {
         @Override
         protected Boolean initialValue() {
             return Boolean.FALSE;
@@ -59,6 +57,7 @@ public final class MainHook implements IXposedHookLoadPackage {
     };
 
     private static final AtomicInteger LOG_COUNT = new AtomicInteger(0);
+    private static final AtomicInteger TOUCH_LOG_COUNT = new AtomicInteger(0);
 
     private static volatile WeakReference<Object> dockServiceRef = new WeakReference<Object>(null);
     private static volatile WeakReference<Object> sidebarCtrlRef = new WeakReference<Object>(null);
@@ -86,7 +85,7 @@ public final class MainHook implements IXposedHookLoadPackage {
                 return;
             }
 
-            // 放行横屏视频工具箱模式下的左上角透明滑条开关
+            // 放行横屏视频工具箱模式下的左上角原生透明滑动条开关
             XposedHelpers.findAndHookMethod(dockCls, "j2", new XC_MethodHook() {
                 @Override
                 protected void afterHookedMethod(MethodHookParam param) {
@@ -125,7 +124,7 @@ public final class MainHook implements IXposedHookLoadPackage {
                 return;
             }
 
-            // 捕获控制器 p 实例，并纠正横屏下 Y 坐标（避免变成竖屏的 770）
+            // 捕获控制器 p 实例，并纠正横屏下 Y 坐标（避免误用竖屏 Y=770）
             XposedHelpers.findAndHookMethod(ctrlCls, "a0", int.class, new XC_MethodHook() {
                 @Override
                 protected void beforeHookedMethod(MethodHookParam param) {
@@ -142,7 +141,6 @@ public final class MainHook implements IXposedHookLoadPackage {
                 }
             });
 
-            // 监听侧边栏展开/收起状态切换
             XposedHelpers.findAndHookMethod(ctrlCls, "W", boolean.class, new XC_MethodHook() {
                 @Override
                 protected void afterHookedMethod(MethodHookParam param) {
@@ -153,7 +151,7 @@ public final class MainHook implements IXposedHookLoadPackage {
                     if (expanded) {
                         hasOpenedOnce = true;
                     } else if (hasOpenedOnce) {
-                        scheduleCleanup("p#W(false)");
+                        scheduleUnlockAfterClose("p#W(false)");
                     }
                 }
             });
@@ -184,13 +182,32 @@ public final class MainHook implements IXposedHookLoadPackage {
                         }
                         if (hasOpenedOnce) {
                             resetTouchControllerFlags();
-                            scheduleCleanup("k#q()");
+                            scheduleUnlockAfterClose("k#q()");
                         }
                     }
                 });
             }
 
-            // 关闭动画结束时会调用 RegionSamplingImageView#g(false)
+            // 记录第二次滑动时的触摸事件是否成功送达滑条根视图 e
+            Class<?> rootCls = XposedHelpers.findClassIfExists(HANDLE_ROOT_CLASS, cl);
+            if (rootCls != null) {
+                XposedHelpers.findAndHookMethod(
+                        rootCls, "onTouch", View.class, MotionEvent.class, new XC_MethodHook() {
+                            @Override
+                            protected void afterHookedMethod(MethodHookParam param) {
+                                MotionEvent me = (MotionEvent) param.args[1];
+                                if (hasOpenedOnce
+                                        && me != null
+                                        && me.getActionMasked() == MotionEvent.ACTION_DOWN
+                                        && TOUCH_LOG_COUNT.incrementAndGet() <= 6) {
+                                    XposedBridge.log(TAG + "2nd+ swipe DOWN received at x="
+                                            + Math.round(me.getRawX()) + ", y="
+                                            + Math.round(me.getRawY()) + " => " + param.getResult());
+                                }
+                            }
+                        });
+            }
+
             Class<?> handleCls = XposedHelpers.findClassIfExists(HANDLE_VIEW_CLASS, cl);
             if (handleCls != null) {
                 XposedHelpers.findAndHookMethod(handleCls, "g", boolean.class, new XC_MethodHook() {
@@ -198,7 +215,7 @@ public final class MainHook implements IXposedHookLoadPackage {
                     protected void afterHookedMethod(MethodHookParam param) {
                         boolean arg = ((Boolean) param.args[0]).booleanValue();
                         if (!arg && hasOpenedOnce) {
-                            cleanupAfterSidebarClose("RegionSamplingImageView#g(false)");
+                            unlockHandleAfterClose("RegionSamplingImageView#g(false)");
                         }
                     }
                 });
@@ -210,30 +227,30 @@ public final class MainHook implements IXposedHookLoadPackage {
                     @Override
                     protected void afterHookedMethod(MethodHookParam param) {
                         if (hasOpenedOnce && "transform".equals(String.valueOf(param.args[0]))) {
-                            cleanupAfterSidebarClose("d$d#onComplete");
+                            unlockHandleAfterClose("d$d#onComplete");
                         }
                     }
                 });
             }
         } catch (Throwable t) {
-            XposedBridge.log(TAG + "Hook collapse cleanup failed: " + t);
+            XposedBridge.log(TAG + "Hook collapse unlock failed: " + t);
         }
     }
 
-    private static void scheduleCleanup(final String source) {
+    private static void scheduleUnlockAfterClose(final String source) {
         MAIN_HANDLER.postDelayed(new Runnable() {
             @Override
             public void run() {
-                cleanupAfterSidebarClose(source);
+                unlockHandleAfterClose(source);
             }
         }, 380L);
     }
 
     /**
-     * 侧边栏实际展开并关闭后，清理透明残留的全屏面板 p#B()，绝不调用 p#N() 或 v2() 销毁滑条。
+     * 侧边栏收起后解除交互锁定并确保滑条窗口可触摸，绝不隐藏任何滑条父容器。
      */
-    private static void cleanupAfterSidebarClose(String source) {
-        if (!hasOpenedOnce || Boolean.TRUE.equals(IN_CLEANUP.get())) {
+    private static void unlockHandleAfterClose(String source) {
+        if (!hasOpenedOnce || Boolean.TRUE.equals(IN_RESTORE.get())) {
             return;
         }
         Object dock = dockServiceRef.get();
@@ -248,56 +265,84 @@ public final class MainHook implements IXposedHookLoadPackage {
             return;
         }
 
-        IN_CLEANUP.set(Boolean.TRUE);
+        IN_RESTORE.set(Boolean.TRUE);
         try {
+            // 1. 复位触摸监听器 k 内部的触发锁标志
             resetTouchControllerFlags();
 
+            // 2. 解除控制器 p 内部在打开/关闭动画期间置为 true 的交互锁 K(false)
             try {
                 XposedHelpers.callMethod(ctrl, "K", Boolean.FALSE);
             } catch (Throwable ignored) {
             }
 
-            // 隐藏透明全屏面板容器 p#B()，防止 alpha=0 的全屏层继续拦截触摸事件
-            int panelVisBefore = -1;
-            try {
-                Object panelObj = XposedHelpers.callMethod(ctrl, "B");
-                if (panelObj instanceof View) {
-                    View panelView = (View) panelObj;
-                    panelVisBefore = panelView.getVisibility();
-                    if (panelView.getVisibility() == View.VISIBLE) {
-                        panelView.setVisibility(View.GONE);
-                    }
-                }
-            } catch (Throwable ignored) {
-            }
-
-            // 确保左上角滑条 View（p#y()）与滑条窗口根视图（p#w()）保持可见且可接收触摸
+            // 3. 保持滑条本身（p#y()）与父容器（p#B()）可见且变换归零
             Object handleObj = XposedHelpers.callMethod(ctrl, "y");
-            if (handleObj instanceof View) {
-                View hv = (View) handleObj;
-                if (hv.getVisibility() != View.VISIBLE) {
-                    hv.setVisibility(View.VISIBLE);
-                }
-                hv.setEnabled(true);
+            View handleView = (handleObj instanceof View) ? (View) handleObj : null;
+            if (handleView != null) {
+                handleView.setVisibility(View.VISIBLE);
+                handleView.setEnabled(true);
+                handleView.setAlpha(1.0f);
+                handleView.setTranslationX(0f);
+                handleView.setTranslationY(0f);
             }
 
+            Object boxObj = XposedHelpers.callMethod(ctrl, "B");
+            if (boxObj instanceof View) {
+                View boxView = (View) boxObj;
+                boxView.setVisibility(View.VISIBLE);
+                boxView.setEnabled(true);
+                boxView.setAlpha(1.0f);
+                boxView.setTranslationX(0f);
+                boxView.setTranslationY(0f);
+            }
+
+            // 4. 校验根窗口 e（p#w()）的 WindowManager.LayoutParams 位置、尺寸与可触摸标志
             Object rootObj = XposedHelpers.callMethod(ctrl, "w");
-            if (rootObj instanceof View) {
-                View rv = (View) rootObj;
-                if (rv.getVisibility() != View.VISIBLE) {
-                    rv.setVisibility(View.VISIBLE);
+            View rootView = (rootObj instanceof View) ? (View) rootObj : null;
+            String wlpInfo = "null";
+            if (rootView != null) {
+                rootView.setVisibility(View.VISIBLE);
+                rootView.setEnabled(true);
+                if (rootView.getLayoutParams() instanceof WindowManager.LayoutParams) {
+                    WindowManager.LayoutParams wlp =
+                            (WindowManager.LayoutParams) rootView.getLayoutParams();
+                    boolean changed = false;
+
+                    if ((wlp.flags & WindowManager.LayoutParams.FLAG_NOT_TOUCHABLE) != 0) {
+                        wlp.flags &= ~WindowManager.LayoutParams.FLAG_NOT_TOUCHABLE;
+                        changed = true;
+                    }
+                    if (wlp.x != 0 || wlp.y != 0) {
+                        wlp.x = 0;
+                        wlp.y = 0;
+                        changed = true;
+                    }
+                    if (wlp.width <= 0 || wlp.width > 300 || wlp.height <= 0 || wlp.height > 600) {
+                        wlp.width = 88;
+                        wlp.height = 308;
+                        changed = true;
+                    }
+                    if (changed && rootView.isAttachedToWindow()) {
+                        WindowManager wm = (WindowManager) rootView.getContext()
+                                .getSystemService(Context.WINDOW_SERVICE);
+                        if (wm != null) {
+                            wm.updateViewLayout(rootView, wlp);
+                        }
+                    }
+                    wlpInfo = "x=" + wlp.x + ",y=" + wlp.y
+                            + ",w=" + wlp.width + ",h=" + wlp.height
+                            + ",flags=0x" + Integer.toHexString(wlp.flags);
                 }
-                rv.setEnabled(true);
             }
 
             if (LOG_COUNT.incrementAndGet() <= 10) {
-                XposedBridge.log(TAG + "Cleaned up closed panel via " + source
-                        + " (panelVisBefore=" + panelVisBefore + ")");
+                XposedBridge.log(TAG + "Unlocked after close via " + source + " [" + wlpInfo + "]");
             }
         } catch (Throwable t) {
-            XposedBridge.log(TAG + "cleanupAfterSidebarClose error: " + t);
+            XposedBridge.log(TAG + "unlockHandleAfterClose error: " + t);
         } finally {
-            IN_CLEANUP.set(Boolean.FALSE);
+            IN_RESTORE.set(Boolean.FALSE);
         }
     }
 
