@@ -1,27 +1,50 @@
-# HyperOS SidePanel Restorer — diagnostic build
+# HyperOS SidePanel Restorer
 
-Target device/build supplied by the user:
-- Device: `shennong`
-- HyperOS: `OS4.0.0.12.XNBCNXM`
-- MIUI UI version: `V816`
+**HyperOS 4 视频工具箱左上角透明滑条恢复模块**
 
-## Current status
+## 项目简介
 
-This is a **diagnostic LSPosed build**, not yet the gesture-restoration release. APK string inspection confirmed that the Security Center APK contains the native VideoToolBox/GameBooster service classes and strings related to the sidebar line/tips. String presence alone does not reveal method signatures, call order, gesture eligibility checks, or the video-toolbox app allowlist.
+HyperOS SidePanel Restorer 是一款基于 LSPosed 的系统增强模块，旨在恢复 HyperOS 4 中被隐藏的视频工具箱左上角透明滑条。
 
-This build logs the exact declared method signatures and runtime calls for selected native methods in `com.miui.securitycenter`. It does not change touch input, show UI, force a sidebar, or modify any app allowlist. This avoids breaking Game Turbo or unrelated gestures while the actual gate is being identified.
+在 HyperOS 4 中，视频工具箱虽然可以正常显示和使用，但原本位于横屏界面左上角、通过屏幕边缘向内滑动呼出的半透明竖条手柄不再显示，导致用户无法像以前一样方便地通过该手柄呼出视频工具箱侧边栏。
 
-## Build
+本模块针对这一问题进行修复，恢复隐藏的原生透明滑条及其对应的侧边栏呼出交互。
 
-Open the project in Android Studio with JDK 17. Build the `app` module. Enable the resulting APK in LSPosed and scope it to:
-- `com.miui.securitycenter`
-- `com.android.systemui`
-- `miui.systemui.plugin`
+## 核心功能
 
-The method inspection currently runs in `com.miui.securitycenter` only.
+- **恢复透明滑条：** 恢复视频工具箱横屏界面左上角隐藏的半透明竖条手柄。
+- **恢复边缘手势：** 支持从屏幕左上角向内滑动呼出视频工具箱侧边栏。
+- **保持原有功能：** 不主动替换视频工具箱界面，保留系统原有功能和交互逻辑。
 
-## Collect logs
 
-Reboot after enabling the module, open a video app that is already listed in Video Toolbox, rotate to landscape, and try the top-left inward swipe several times. Then export the LSPosed log and send entries beginning with `[SidePanelRestorer]`.
+## 安装方法
 
-The next build can then hook the confirmed native eligibility/gesture path and reuse the native top-left handle and sidebar launcher. Do not treat this diagnostic APK as the final feature module.
+1. 安装模块 APK。
+2. 打开 LSPosed 管理器。
+3. 启用 HyperOS SidePanel Restorer。
+4. 设置以下作用域：
+
+   - `com.miui.securitycenter`
+   - `com.android.systemui`
+
+5. 重启手机，使模块生效。
+
+## 使用方法
+
+1. 打开已经加入视频工具箱支持列表的应用。
+2. 将手机切换至横屏。
+3. 查看屏幕左上角。
+4. 从左上角向屏幕内部滑动。
+5. 呼出视频工具箱原生侧边栏。
+
+## 项目目标
+
+让 HyperOS 4 用户重新获得视频工具箱原本的左上角透明滑条入口，恢复熟悉的边缘滑动呼出体验，同时尽可能不影响系统原有的视频工具箱和游戏工具箱功能。
+
+---
+
+**项目名称：** HyperOS SidePanel Restorer
+
+**项目类型：** LSPosed 系统增强模块
+
+**核心目标：** 恢复 HyperOS 4 隐藏的视频工具箱左上角透明滑条。
