@@ -30,14 +30,18 @@ import de.robv.android.xposed.XposedHelpers;
 import de.robv.android.xposed.callbacks.XC_LoadPackage;
 
 /**
- * HyperOS 4 视频工具箱横屏原生左上角透明滑动条恢复模块（修复 + 绕过 logd 文件日志版）。
+ * HyperOS 4 视频工具箱横屏原生左上角透明滑动条恢复模块。
+ * 修复 <clinit> 静态初始化 Handler 崩溃 + 触摸控制器/布局参数 Bug + 绕过 logd 文件日志。
  */
 public final class MainHook implements IXposedHookLoadPackage {
 
     private static final String TAG = "[SP-RESTORE] ";
     private static final String TARGET_PKG = "com.miui.securitycenter";
-    private static final String LOG_FILE_PATH =
-            "/data/user/0/com.miui.securitycenter/cache/sp_restore.log";
+    private static final String LOG_FILE_NAME = "sp_restore.log";
+    private static final String FALLBACK_LOG_PATH =
+            "/data/user/0/com.miui.securitycenter/cache/" + LOG_FILE_NAME;
+    private static final String FALLBACK_DE_LOG_PATH =
+            "/data/user_de/0/com.miui.securitycenter/cache/" + LOG_FILE_NAME;
     private static final long MAX_LOG_BYTES = 512L * 1024L;
 
     private static final String DOCK_SERVICE_CLASS =
@@ -51,7 +55,8 @@ public final class MainHook implements IXposedHookLoadPackage {
 
     private static final int MODE_VIDEO_TOOLBOX = 3;
 
-    private static final Handler MAIN_HANDLER = new Handler(Looper.getMainLooper());
+    // 绝不能在 static 初始化阶段调用 new Handler(Looper.getMainLooper())，否则早于 Looper 准备时会直接崩溃
+    private static volatile Handler mainHandler;
     private static final Object LOG_LOCK = new Object();
 
     private static final ThreadLocal<Boolean> IN_HOOK = new ThreadLocal<Boolean>() {
@@ -89,18 +94,30 @@ public final class MainHook implements IXposedHookLoadPackage {
         final String proc = lp.processName != null ? lp.processName : "unknown";
         log("handleLoadPackage pkg=" + lp.packageName + ", proc=" + proc);
 
-        // 不再静默丢弃非 :ui 进程，先探测 DockWindowManagerService 是否存在于当前进程
         Class<?> dockCls = XposedHelpers.findClassIfExists(DOCK_SERVICE_CLASS, lp.classLoader);
         if (dockCls == null) {
             log("DockWindowManagerService not found in proc=" + proc);
             return;
         }
 
-        // 仅在 :ui 或实际加载到 DockWindowManagerService 的进程中挂载
         log("Found DockWindowManagerService in proc=" + proc + ", installing hooks...");
         hookDockWindowManagerService(dockCls);
         hookSidebarController(lp.classLoader);
         hookSidebarTouchAndCollapse(lp.classLoader);
+    }
+
+    private static Handler getMainHandler() {
+        Handler h = mainHandler;
+        if (h != null) {
+            return h;
+        }
+        Looper looper = Looper.getMainLooper();
+        if (looper != null) {
+            h = new Handler(looper);
+            mainHandler = h;
+            return h;
+        }
+        return null;
     }
 
     private static void hookDockWindowManagerService(Class<?> dockCls) {
@@ -293,7 +310,6 @@ public final class MainHook implements IXposedHookLoadPackage {
                             sidebarTouchRef = new WeakReference<Object>(param.thisObject);
                         }
                         if (hasOpenedInVideoLandscape) {
-                            // 不再暴力把 k 里所有 boolean 全清为 false，先记录字段值便于精准定位
                             logTouchControllerBooleans("after k#q()");
                             scheduleUnlockAfterClose("k#q()", 380L);
                         }
@@ -371,7 +387,12 @@ public final class MainHook implements IXposedHookLoadPackage {
     }
 
     private static void scheduleUnlockAfterClose(final String source, long delayMs) {
-        MAIN_HANDLER.postDelayed(new Runnable() {
+        Handler h = getMainHandler();
+        if (h == null) {
+            log("scheduleUnlockAfterClose skipped: mainLooper is null");
+            return;
+        }
+        h.postDelayed(new Runnable() {
             @Override
             public void run() {
                 unlockHandleAfterClose(source);
@@ -401,14 +422,12 @@ public final class MainHook implements IXposedHookLoadPackage {
 
         IN_RESTORE.set(Boolean.TRUE);
         try {
-            // 1. 解除控制器 p 内部在动画期间置为 true 的交互锁 K(false)
             try {
                 XposedHelpers.callMethod(ctrl, "K", Boolean.FALSE);
             } catch (Throwable t) {
                 log("ctrl#K(false) failed: " + t);
             }
 
-            // 2. 保持滑条本身（p#y()）与父容器（p#B()）可见且变换归零
             Object handleObj = XposedHelpers.callMethod(ctrl, "y");
             if (handleObj instanceof View) {
                 View handleView = (View) handleObj;
@@ -429,7 +448,6 @@ public final class MainHook implements IXposedHookLoadPackage {
                 boxView.setTranslationY(0f);
             }
 
-            // 3. 仅移除 FLAG_NOT_TOUCHABLE，绝不覆盖 WRAP_CONTENT/MATCH_PARENT 或强改 x/y
             Object rootObj = XposedHelpers.callMethod(ctrl, "w");
             View rootView = (rootObj instanceof View) ? (View) rootObj : null;
             String wlpInfo = "null";
@@ -607,11 +625,27 @@ public final class MainHook implements IXposedHookLoadPackage {
         writeLogToFile(line);
     }
 
+    private static File resolveLogFile() {
+        try {
+            Context ctx = AndroidAppHelper.currentApplication();
+            if (ctx != null && ctx.getCacheDir() != null) {
+                return new File(ctx.getCacheDir(), LOG_FILE_NAME);
+            }
+        } catch (Throwable ignored) {
+        }
+        File f = new File(FALLBACK_LOG_PATH);
+        File parent = f.getParentFile();
+        if (parent != null && (parent.exists() || parent.mkdirs())) {
+            return f;
+        }
+        return new File(FALLBACK_DE_LOG_PATH);
+    }
+
     private static void writeLogToFile(String line) {
         synchronized (LOG_LOCK) {
             BufferedWriter bw = null;
             try {
-                File f = new File(LOG_FILE_PATH);
+                File f = resolveLogFile();
                 File parent = f.getParentFile();
                 if (parent != null && !parent.exists()) {
                     parent.mkdirs();
